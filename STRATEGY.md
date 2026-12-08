@@ -37,9 +37,9 @@ close history (cold start, no warm-up data):
   standard deviation of the horizon return — a trend, not noise.
 - **Entry gates** (all required): at least 24 bars of history, score
   ≥ 1.25, EMA(8) > EMA(24) with price above EMA(24), and 24-bar
-  momentum above +1.5% — a fee hurdle well above the 0.6% round-trip
+  momentum above +2.5% — a fee hurdle well above the 0.6% round-trip
   cost, so the bot never pays 0.3% to chase a move smaller than the
-  cost of trading it.
+  cost of trading it. (v2 raised this from +1.5%; see Validation.)
 - **Sizing**: target weight grows with score strength and shrinks with
   volatility (volatility targeting around 0.35% per 15m bar), capped
   at 50% per asset and 60% total alt exposure, allocated
@@ -55,8 +55,10 @@ close history (cold start, no warm-up data):
   band are ignored. With a 0.3% fee per trade and only 288 steps,
   turnover is the enemy: the design target is a handful of large,
   high-conviction trades, not continuous rebalancing. No new entries
-  after step 252 (last 9 hours) — too little time left to earn back
-  the round-trip fees.
+  after step 216 (last 18 hours) — too little time left to earn back
+  the round-trip fees. (v2 moved this from step 252; see Validation.
+  The forced-trade fallback below is exempt, so prize eligibility is
+  unaffected.)
 
 ## Risk controls
 
@@ -81,9 +83,41 @@ eligibility beats a perfect record of holds.
 
 ## Validation
 
-Parameters were set from Kraken public OHLC backtests of BTC-quoted
-alts (ETH/SOL/XRP as liquid stand-ins) with cold starts, 0.3% fees and
-the 20% chunk rule, using split-sample checks rather than fitting the
-practice window. `backtest.ts` reproduces those runs. The practice
-window is used only as a protocol/sanity check via the kit's
-grade-local, not for parameter tuning.
+v1 was set from three overlapping Kraken windows (ETH/SOL/XRP
+stand-ins) — too little data to distinguish parameter choices. v2
+re-tested the design on 119 non-overlapping 288-bar cold-start
+windows (2025-12-14 → 2026-12-06) of Binance Vision public 15m
+klines, ETH/SOL/RAY priced in BTC as altUSDT/BTCUSDT — the same
+ratio construction as the graded DEX candles, with the real RAY leg
+(Kraken lists no RAY/BTC). Next-bar-open fills, 0.3% fees, end
+liquidation, score = final × (1 − max DD). `backtest.ts` reproduces
+this. The practice window was never used for tuning.
+
+Variants were selected on the recent 180 days (59 windows) and then
+checked untouched on the prior 180 days (59 windows); the combined
+table adds the one boundary window between the halves. Looser entry
+(score 0.85–1.0), higher exposure caps (80–100%), and larger sizing
+all hurt the median/mean score in both halves; concentration only
+raised the single best window while worsening everything else. Two
+changes improved the distribution in both halves and in the
+holdout, and are the whole v2 diff:
+
+- fee hurdle +1.5% → +2.5% (24-bar momentum), and
+- last new entry step 252 → 216.
+
+Combined 119 windows, score distribution:
+
+| params | median | mean | p90 | max | score>1 | beat buy-hold | worst DD | trades/window |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| v1 | 0.9838 | 0.9804 | 0.9982 | 1.0261 | 7% | 68% | 6.0% | 4.9 |
+| v2 | 0.9923 | 0.9893 | 1.0004 | 1.0356 | 11% | 77% | 6.0% | 3.0 |
+
+Paired per window, v2 beats v1 in 75/119 windows, mean
++0.89pp of score. Honest limits: median score is still below 1.0 —
+alts mostly fell against BTC over this year, and buy-and-hold's
+median was 0.96–0.97 — so this is loss avoidance plus selective
+participation, not a money printer; average exposure is ~5%, so in
+a strong alt rally buy-and-hold (p90 ≈ 1.01–1.02, max ≈ 1.11)
+finishes well ahead. The bet is that the winning tail in a flat or
+falling-alt window sits near 1.00–1.03, where v2's distribution is
+strictly better than v1's.

@@ -1,267 +1,203 @@
 /**
- * Local backtest for the BTC Ledger bot. No kit, no submission, no trading.
+ * Multi-window backtest for the BTC Ledger bot. Local analysis only:
+ * no kit, no submission, no trading, no keys.
  *
- * Data: Kraken public OHLC (no key) for ETH/XBT, SOL/XBT, XRP/XBT — three
- * liquid alts quoted in BTC, matching the bounty's "keep the most BTC"
- * numeraire. Binance was tried first and is geo-blocked from this VM
- * ("Service unavailable from a restricted location"); Kraken works.
- * If Kraken is unreachable, falls back to a seeded synthetic
- * regime-switching series and says so in the output.
+ * Why this replaced the original 3-window Kraken check: three
+ * overlapping windows from one week cannot distinguish parameter
+ * choices, and Kraken lists no RAY/BTC pair (720-bar cap at 15m).
+ * This version fetches ~360 days of public 15m klines from Binance
+ * Vision (data-api.binance.vision, no key) for BTC/ETH/SOL/RAY in
+ * USDT and prices each alt in BTC as altUSDT / BTCUSDT — the same
+ * ratio construction the graded DEX candles use (asset USD price /
+ * BTC USD price), and it includes the real RAY leg instead of an XRP
+ * stand-in. Ratio closes deviate from direct ETHBTC/SOLBTC closes by
+ * at most ~0.2% (checked 2026-12-08).
  *
- * Simulation fidelity: fees 0.3% deducted from traded amount, minimum trade
- * chunk 20% of equity (enforced inside main.ts step()), bot starts cold
- * (no warm-up history — same as a fresh replay), one decision per asset per
- * bar, fills at bar close. Equity/drawdown marked at bar close after trades.
+ * Method: bars aligned to UTC midnight, split into NON-overlapping
+ * 288-bar (3-day) cold-start windows — the graded shape. Each window
+ * starts the bot from cash with no history; orders fill at the next
+ * bar's open with the 0.3% fee; leftover positions are liquidated at
+ * the last close minus fee. Score = final BTC x (1 - max drawdown),
+ * drawdown marked at each step close. Reports the score distribution
+ * for the shipped parameters, the previous (v1) parameters, and an
+ * equal-weight buy-and-hold reference, overall and by half, so a
+ * change has to hold up out of sample rather than in one regime.
+ * The kit practice window is never used here.
  *
- * Usage:
- *   node backtest.ts                 # 4h bars, full + split-sample
- *   node backtest.ts --interval 1440 # daily bars (~720d)
- *   node backtest.ts --grid          # modest parameter sweep, 1st half,
- *                                    # validated on 2nd half (anti-overfit)
+ * Usage: node backtest.ts [--days 360]   (needs network; behind a
+ * proxy, NODE_USE_ENV_PROXY=1 node backtest.ts)
  */
 
 import { createState, step, equityBtc, DEFAULT_PARAMS } from "./main.ts";
 import type { StrategyParams } from "./main.ts";
 
-interface Series {
+interface Bar {
+  t: number;
+  open: number;
+  close: number;
+}
+interface Asset {
   symbol: string;
-  times: number[];
-  closes: number[];
+  bars: Bar[];
 }
-
-interface Metrics {
-  label: string;
-  finalBtc: number;
-  maxDrawdown: number;
+interface Result {
+  score: number;
+  final: number;
+  maxDd: number;
   trades: number;
-  feesPaidBtc: number;
   avgExposure: number;
+  bhScore: number;
 }
 
-const PAIRS: Array<[string, string]> = [
-  ["ETH", "ETHXBT"],
-  ["SOL", "SOLXBT"],
-  ["XRP", "XRPXBT"],
-];
+const FEE = 0.003;
+const WINDOW = 288;
 
 /* ------------------------------------------------------------- data load */
 
-async function fetchKraken(intervalMin: number): Promise<Series[] | null> {
-  try {
-    const out: Series[] = [];
-    for (const [symbol, pair] of PAIRS) {
-      const res = await fetch(`https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${intervalMin}`);
-      if (!res.ok) return null;
-      const json = (await res.json()) as { error: string[]; result: Record<string, unknown> };
-      if (json.error?.length) return null;
-      const key = Object.keys(json.result).find((k) => k !== "last");
-      if (!key) return null;
-      const rows = json.result[key] as Array<[number, string, string, string, string, ...unknown[]]>;
-      out.push({
-        symbol,
-        times: rows.map((r) => r[0]),
-        closes: rows.map((r) => Number(r[4])),
-      });
-    }
-    // Align on common timestamps.
-    const common = out[0].times.filter((t) => out.every((s) => s.times.includes(t)));
-    return out.map((s) => {
-      const idx = new Map(s.times.map((t, i) => [t, i]));
-      return { symbol: s.symbol, times: common, closes: common.map((t) => s.closes[idx.get(t)!]) };
-    });
-  } catch {
-    return null;
+async function fetchKlines(symbol: string, startMs: number, endMs: number): Promise<Array<[number, number, number]>> {
+  const rows: Array<[number, number, number]> = [];
+  let t = startMs;
+  while (t < endMs) {
+    const url =
+      `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}` +
+      `&interval=15m&limit=1000&startTime=${t}&endTime=${endMs - 1}`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`${symbol}: HTTP ${res.status}`);
+    const json = (await res.json()) as Array<[number, string, string, string, string, ...unknown[]]>;
+    if (json.length === 0) break;
+    for (const k of json) rows.push([k[0], Number(k[1]), Number(k[4])]);
+    t = json[json.length - 1][0] + 900_000;
   }
+  return rows;
 }
 
-/** Seeded regime-switching synthetic fallback (only if Kraken unreachable). */
-function syntheticSeries(bars = 720): Series[] {
-  let seed = 42;
-  const rand = () => {
-    seed = (seed * 1103515245 + 12345) % 2147483648;
-    return seed / 2147483648;
-  };
-  const gauss = () => (rand() + rand() + rand() + rand() - 2) / 2;
-  return PAIRS.map(([symbol], k) => {
-    let price = [0.03, 0.0016, 0.000025][k];
-    let drift = 0;
-    const closes: number[] = [];
-    const times: number[] = [];
-    for (let i = 0; i < bars; i++) {
-      if (i % 90 === 0) drift = (rand() - 0.52) * 0.004; // regime switch, slight bearish tilt vs BTC
-      price *= Math.exp(drift / 16 + gauss() * 0.004);
-      closes.push(price);
-      times.push(i * 900);
-    }
-    return { symbol, times, closes };
-  });
+async function loadAssets(days: number): Promise<Asset[]> {
+  const end = Math.floor(Date.now() / 900_000) * 900_000; // drop the live partial bar
+  const start = end - days * 86_400_000;
+  const btc = await fetchKlines("BTCUSDT", start, end);
+  const assets: Asset[] = [];
+  for (const symbol of ["ETH", "SOL", "RAY"]) {
+    const rows = await fetchKlines(`${symbol}USDT`, start, end);
+    if (rows.length !== btc.length) throw new Error(`${symbol}: bar count mismatch vs BTC`);
+    assets.push({
+      symbol,
+      bars: rows.map((r, i) => ({ t: r[0], open: r[1] / btc[i][1], close: r[2] / btc[i][2] })),
+    });
+  }
+  // Align windows to UTC midnight, like the graded window.
+  const offset = assets[0].bars.findIndex((b) => b.t % 86_400_000 === 0);
+  return assets.map((a) => ({ symbol: a.symbol, bars: a.bars.slice(offset) }));
 }
 
 /* ------------------------------------------------------------ simulation */
 
-function metricsFromEquity(label: string, equityCurve: number[], trades: number, fees: number, exposureSum: number): Metrics {
-  let peak = equityCurve[0] ?? 1;
-  let maxDd = 0;
-  for (const eq of equityCurve) {
-    peak = Math.max(peak, eq);
-    maxDd = Math.max(maxDd, 1 - eq / peak);
-  }
-  return {
-    label,
-    finalBtc: equityCurve[equityCurve.length - 1] ?? 1,
-    maxDrawdown: maxDd,
-    trades,
-    feesPaidBtc: fees,
-    avgExposure: equityCurve.length ? exposureSum / equityCurve.length : 0,
-  };
-}
-
-function runStrategy(data: Series[], from: number, to: number, params: StrategyParams, label: string): Metrics {
+function runWindow(data: Asset[], start: number, p: StrategyParams): Result {
   const state = createState(1.0);
-  const curve: number[] = [1.0];
+  const curve = [1.0];
   let exposureSum = 0;
-  for (let i = from; i < to; i++) {
-    for (const s of data) {
-      step(state, { symbol: s.symbol, price: s.closes[i], timestamp: s.times[i] }, params);
+  for (let i = start; i < start + WINDOW; i++) {
+    for (const a of data) {
+      const b = a.bars[i];
+      step(state, { symbol: a.symbol, price: b.close, open: b.open, timestamp: b.t + 900_000 }, p);
     }
     const eq = equityBtc(state);
     curve.push(eq);
     exposureSum += eq > 0 ? 1 - state.cashBtc / eq : 0;
   }
-  // End of window: positions are sold at latest close with the 0.3% fee.
   const posValue = Math.max(0, equityBtc(state) - state.cashBtc);
-  curve.push(equityBtc(state) - posValue * params.feeRate);
-  return metricsFromEquity(label, curve, state.trades, state.feesPaidBtc, exposureSum);
+  const final = equityBtc(state) - posValue * FEE;
+  curve.push(final);
+  let peak = 1;
+  let maxDd = 0;
+  for (const eq of curve) {
+    peak = Math.max(peak, eq);
+    maxDd = Math.max(maxDd, 1 - eq / peak);
+  }
+  // Equal-weight buy-and-hold reference, fees in and out.
+  const units = data.map((a) => ((1 / data.length) * (1 - FEE)) / a.bars[start].close);
+  let bhPeak = 0;
+  let bhDd = 0;
+  let bhFinal = 0;
+  for (let i = start; i < start + WINDOW; i++) {
+    const eq = units.reduce((acc, u, k) => acc + u * data[k].bars[i].close, 0);
+    if (i === start + WINDOW - 1) bhFinal = eq * (1 - FEE);
+    bhPeak = Math.max(bhPeak, eq);
+    bhDd = Math.max(bhDd, 1 - eq / bhPeak);
+  }
+  return {
+    score: final * (1 - maxDd),
+    final,
+    maxDd,
+    trades: state.trades,
+    avgExposure: exposureSum / WINDOW,
+    bhScore: bhFinal * (1 - bhDd),
+  };
 }
 
-/** Equal-weight buy-and-hold of the 3 alts (one 0.3% fee per leg at entry). */
-function runBuyHold(data: Series[], from: number, to: number): Metrics {
-  const fee = DEFAULT_PARAMS.feeRate;
-  const units = data.map((s) => ((1 / data.length) * (1 - fee)) / s.closes[from]);
-  const curve: number[] = [];
-  for (let i = from; i < to; i++) {
-    curve.push(units.reduce((acc, u, k) => acc + u * data[k].closes[i], 0));
-  }
-  return metricsFromEquity("buy-and-hold alts (equal wt)", curve, data.length, fee, curve.length);
-}
-
-/**
- * Naive momentum baseline: every 24 bars, put 60% of equity into whichever
- * asset has the best trailing 36-bar momentum (if positive), else cash.
- * Switches pay the 0.3% fee on both legs; chunks respect the 20% minimum.
- */
-function runNaiveMomentum(data: Series[], from: number, to: number): Metrics {
-  const fee = DEFAULT_PARAMS.feeRate;
-  let cash = 1.0;
-  let held = -1;
-  let units = 0;
-  let trades = 0;
-  let fees = 0;
-  let exposureSum = 0;
-  const curve: number[] = [1.0];
-  const equityAt = (i: number) => cash + (held >= 0 ? units * data[held].closes[i] : 0);
-  for (let i = from; i < to; i++) {
-    if (i > from && (i - from) % 24 === 0 && i - 36 >= from) {
-      let best = -1;
-      let bestMom = 0;
-      data.forEach((s, k) => {
-        const mom = Math.log(s.closes[i] / s.closes[i - 36]);
-        if (mom > bestMom) {
-          bestMom = mom;
-          best = k;
-        }
-      });
-      if (best !== held) {
-        if (held >= 0 && units > 0) {
-          const gross = units * data[held].closes[i];
-          fees += gross * fee;
-          cash += gross * (1 - fee);
-          units = 0;
-          trades++;
-        }
-        held = best;
-        if (held >= 0) {
-          const spend = 0.6 * cash;
-          fees += spend * fee;
-          units = (spend * (1 - fee)) / data[held].closes[i];
-          cash -= spend;
-          trades++;
-        }
-      }
-    }
-    const eq = equityAt(i);
-    curve.push(eq);
-    exposureSum += eq > 0 ? 1 - cash / eq : 0;
-  }
-  return metricsFromEquity("naive momentum (60%, 24-bar)", curve, trades, fees, exposureSum);
+function runAll(data: Asset[], p: StrategyParams): Result[] {
+  const out: Result[] = [];
+  for (let s = 0; s + WINDOW <= data[0].bars.length; s += WINDOW) out.push(runWindow(data, s, p));
+  return out;
 }
 
 /* ---------------------------------------------------------------- report */
 
-function fmt(m: Metrics): string {
-  return (
-    `${m.label.padEnd(34)} final ${m.finalBtc.toFixed(4)} BTC  ` +
-    `maxDD ${(m.maxDrawdown * 100).toFixed(1).padStart(5)}%  ` +
-    `trades ${String(m.trades).padStart(3)}  fees ${m.feesPaidBtc.toFixed(4)} BTC  ` +
-    `avgExposure ${(m.avgExposure * 100).toFixed(0)}%`
-  );
-}
+const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+const quantile = (xs: number[], f: number) => {
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(f * s.length))];
+};
 
-function reportWindow(data: Series[], from: number, to: number, title: string): void {
-  console.log(`\n== ${title} (bars ${from}..${to - 1}, n=${to - from}) ==`);
-  console.log(fmt({ label: "hold BTC (do nothing)", finalBtc: 1, maxDrawdown: 0, trades: 0, feesPaidBtc: 0, avgExposure: 0 }));
-  console.log(fmt(runBuyHold(data, from, to)));
-  console.log(fmt(runNaiveMomentum(data, from, to)));
-  console.log(fmt(runStrategy(data, from, to, DEFAULT_PARAMS, "THIS BOT (default params)")));
+function report(label: string, res: Result[]): void {
+  const scores = res.map((r) => r.score);
+  const pct = (n: number) => `${((n / res.length) * 100).toFixed(0)}%`;
+  console.log(
+    `${label.padEnd(28)} n=${res.length} med ${quantile(scores, 0.5).toFixed(4)} ` +
+      `mean ${mean(scores).toFixed(4)} p90 ${quantile(scores, 0.9).toFixed(4)} ` +
+      `max ${Math.max(...scores).toFixed(4)} min ${Math.min(...scores).toFixed(4)} ` +
+      `score>1 ${pct(res.filter((r) => r.score > 1).length)} ` +
+      `beatBH ${pct(res.filter((r) => r.score > r.bhScore).length)} ` +
+      `worstDD ${(Math.max(...res.map((r) => r.maxDd)) * 100).toFixed(1)}% ` +
+      `trades ${mean(res.map((r) => r.trades)).toFixed(1)} ` +
+      `expo ${(mean(res.map((r) => r.avgExposure)) * 100).toFixed(0)}%`,
+  );
 }
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const interval = Number(args[args.indexOf("--interval") + 1]) || 15;
-  const grid = args.includes("--grid");
+  const days = Number(args[args.indexOf("--days") + 1]) || 360;
+  const data = await loadAssets(days);
+  const n = Math.floor(data[0].bars.length / WINDOW);
+  console.log(
+    `Binance Vision 15m, ETH/SOL/RAY in BTC via USDT ratio, ` +
+      `${new Date(data[0].bars[0].t).toISOString()} .. ` +
+      `${new Date(data[0].bars[n * WINDOW - 1].t + 900_000).toISOString()}, ` +
+      `${n} non-overlapping 288-bar cold-start windows`,
+  );
 
-  let data = await fetchKraken(interval);
-  const source = data ? `Kraken public OHLC, interval=${interval}min` : "SYNTHETIC regime-switching (Kraken unreachable)";
-  if (!data) data = syntheticSeries();
-  const n = data[0].closes.length;
-  const start = new Date(data[0].times[0] * 1000).toISOString();
-  const end = new Date(data[0].times[n - 1] * 1000).toISOString();
-  console.log(`Data: ${source}`);
-  console.log(`Assets: ${data.map((s) => s.symbol + "/BTC").join(", ")}  bars=${n}  ${start} .. ${end}`);
+  // v1 = the originally submitted parameters; v2 = shipped defaults.
+  const v1: StrategyParams = { ...DEFAULT_PARAMS, feeHurdleMomentum: 0.015, lastEntryStep: 252 };
+  const v1Res = runAll(data, v1);
+  const v2Res = runAll(data, DEFAULT_PARAMS);
+  const bhRes = v1Res.map((r) => ({ ...r, score: r.bhScore }));
 
-  // The graded window is 288 steps of 15m, cold start: sanity-check on
-  // rolling 288-bar cold-start windows, not one long run.
-  const W = Math.min(288, n);
-  reportWindow(data, 0, W, "288-BAR WINDOW A (cold start)");
-  if (n > W) reportWindow(data, Math.floor((n - W) / 2), Math.floor((n - W) / 2) + W, "288-BAR WINDOW B (cold start)");
-  if (n > W) reportWindow(data, n - W, n, "288-BAR WINDOW C (cold start, latest)");
-  const mid = Math.floor(n / 2);
+  report("v1 params (hurdle1.5/last252)", v1Res);
+  report("v2 params (hurdle2.5/last216)", v2Res);
+  report("buy-hold equal weight (ref)", bhRes);
 
-  if (grid) {
-    console.log("\n== PARAMETER SWEEP (first half only; score = final - 0.5*maxDD) ==");
-    const rows: Array<{ params: StrategyParams; inM: Metrics; outM: Metrics }> = [];
-    for (const entryScore of [0.5, 0.8, 1.1]) {
-      for (const maxExposure of [0.4, 0.6]) {
-        for (const stopLoss of [0.035, 0.05]) {
-          for (const minBarsBetweenTrades of [12, 24]) {
-            const params = { ...DEFAULT_PARAMS, entryScore, maxExposure, stopLoss, minBarsBetweenTrades };
-            const inM = runStrategy(data, 0, mid, params, "");
-            const outM = runStrategy(data, mid, n, params, "");
-            rows.push({ params, inM, outM });
-          }
-        }
-      }
-    }
-    rows.sort((a, b) => b.inM.finalBtc - 0.5 * b.inM.maxDrawdown - (a.inM.finalBtc - 0.5 * a.inM.maxDrawdown));
-    for (const r of rows) {
-      const p = r.params;
-      console.log(
-        `entry=${p.entryScore} maxExp=${p.maxExposure} stop=${p.stopLoss} minHold=${p.minBarsBetweenTrades}  ` +
-          `IN final ${r.inM.finalBtc.toFixed(4)} DD ${(r.inM.maxDrawdown * 100).toFixed(1)}% trades ${r.inM.trades} | ` +
-          `OUT final ${r.outM.finalBtc.toFixed(4)} DD ${(r.outM.maxDrawdown * 100).toFixed(1)}% trades ${r.outM.trades}`,
-      );
-    }
-  }
+  const half = Math.floor(n / 2);
+  report("v1 first half", v1Res.slice(0, half));
+  report("v2 first half", v2Res.slice(0, half));
+  report("v1 second half", v1Res.slice(half));
+  report("v2 second half", v2Res.slice(half));
+
+  const diffs = v2Res.map((r, i) => r.score - v1Res[i].score);
+  const m = mean(diffs);
+  const sd = Math.sqrt(mean(diffs.map((d) => (d - m) * (d - m))));
+  console.log(
+    `paired v2-v1: mean ${(m * 100).toFixed(2)}pp, wins ${diffs.filter((d) => d > 0).length}/${n}, ` +
+      `t=${(m / (sd / Math.sqrt(n))).toFixed(2)}`,
+  );
 }
 
 main().catch((e) => {

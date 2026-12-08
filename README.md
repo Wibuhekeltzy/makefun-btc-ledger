@@ -37,36 +37,39 @@ candle) to compute total holdings and position weights. See
 
 BTC cash is the default; alts must earn entry via risk-adjusted
 momentum (8/24/64-bar log-momentum ÷ volatility, score ≥ 1.25),
-EMA(8) > EMA(24) trend, and 24-bar momentum > +1.5% (fee hurdle vs
+EMA(8) > EMA(24) trend, and 24-bar momentum > +2.5% (fee hurdle vs
 the 0.6% round trip). Volatility-targeted sizing, 50% per-asset /
 60% total exposure caps, 24-bar minimum between trades per asset,
 25% rebalance band, −3.5% stop-loss, −5% trailing stop, drawdown
 circuit-breaker (scale down past 2.5% DD, exit + cooldown past 5%),
-no new entries after step 252, and a forced-trade fallback from
+no new entries after step 216, and a forced-trade fallback from
 step 192 (hard deadline step 240) so the entry always has a filled
 trade. Parameters are tuned for 15m bars over the 288-step
 cold-start window; rationale in STRATEGY.md.
 
-## Backtest sanity (Kraken, not the practice window)
+## Backtest (119 windows, not the practice window)
 
-`backtest.ts` fetches Kraken public 15m OHLC for ETH/BTC, SOL/BTC,
-XRP/BTC (liquid BTC-quoted stand-ins; the graded assets are
-ETH/SOL/RAY) and runs rolling 288-bar cold-start windows with 0.3%
-fees, next-bar fills, and end liquidation. 2026-11-30 → 2026-12-08:
+`backtest.ts` fetches ~360 days of Binance Vision public 15m klines
+and prices ETH/SOL/RAY in BTC as altUSDT/BTCUSDT (the graded candles
+are the same USD-ratio construction; Kraken lists no RAY/BTC). It
+runs 119 non-overlapping 288-bar cold-start windows
+(2025-12-14 → 2026-12-06) with next-bar-open fills, 0.3% fees and
+end liquidation. Score = final BTC × (1 − max drawdown):
 
-| 288-bar window | Bot final | Max DD | Trades | Fees | Buy-hold final/DD | Naive momentum final/DD |
-|---|---:|---:|---:|---:|---|---|
-| A | 1.0108 | 0.7% | 4 | 0.0047 | 1.0497 / 1.6% | 0.9750 / 2.9% |
-| B | 1.0422 | 1.3% | 10 | 0.0106 | 1.0860 / 3.6% | 1.0254 / 2.4% |
-| C (latest) | 0.9789 | 2.2% | 8 | 0.0086 | 0.9875 / 5.1% | 0.9824 / 4.1% |
+| params | median | mean | p90 | max | score>1 | beat buy-hold | worst DD |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| v1 (hurdle +1.5%, last entry 252) | 0.9838 | 0.9804 | 0.9982 | 1.0261 | 7% | 68% | 6.0% |
+| v2 (hurdle +2.5%, last entry 216) | 0.9923 | 0.9893 | 1.0004 | 1.0356 | 11% | 77% | 6.0% |
+| buy-and-hold equal weight (ref) | 0.9574 | 0.9613 | 1.0160 | 1.1109 | 17% | — | — |
 
-A parameter sweep over these windows showed loose entry (score 0.85)
-churns fees badly at 15m (19 trades, 5.2% DD in window C); the shipped
-strict entry (1.25) + 24-bar trade spacing was near the top on average
-score final×(1−DD) without being the single best cell. Honest limits:
-three overlapping windows from one week is a sanity check, not proof;
-average exposure is low (~6–15%), so in a strong alt run buy-and-hold
-finishes higher; the graded RAY leg is more volatile than XRP.
+v2 was selected on the recent 180 days and confirmed on the prior
+180 days untouched (mean score +0.89pp / +0.90pp vs v1 in the two
+halves; paired wins 75/119). Looser entry, higher exposure caps and
+larger sizing all tested worse on median/mean in both halves —
+concentration only raised the single best window. Honest limits:
+median score is below 1.0 because alts mostly fell vs BTC this
+year; average exposure is ~5%, so in a strong alt rally
+buy-and-hold finishes far ahead. Full method in STRATEGY.md.
 
 ## Run
 
@@ -74,13 +77,13 @@ Node 22.18+ (type stripping), standard library only, no dependencies.
 
 ```sh
 node main.ts       # protocol lines on stdin -> decision lines on stdout
-node backtest.ts   # Kraken 15m rolling 288-bar windows (needs network)
+node backtest.ts   # 118 non-overlapping 288-bar windows (needs network)
 ```
 
 ## Files
 
 - `main.ts` — bot: strategy core + self-simulated ledger + protocol adapter.
 - `STRATEGY.md` — how the bot decides (required by the rules).
-- `backtest.ts` — Kraken/synthetic sanity backtest vs baselines.
+- `backtest.ts` — multi-window backtest vs v1 params and buy-and-hold.
 - `.makefun/owner.json` — entry owner wallet.
 - `LICENSE` (MIT).

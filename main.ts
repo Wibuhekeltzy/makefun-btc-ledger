@@ -84,6 +84,8 @@ export interface StrategyParams {
   feeHurdleMomentum: number;
   maxAssetWeight: number;
   maxExposure: number;
+  baseWeight: number;
+  weightSlope: number;
   refVolPerBar: number;
   minBarsBetweenTrades: number;
   stopLoss: number;
@@ -111,9 +113,11 @@ export const DEFAULT_PARAMS: StrategyParams = {
   emaSlow: 24,
   entryScore: 1.25, // strict: sweep showed loose entry churns fees at 15m
   exitScore: 0.0,
-  feeHurdleMomentum: 0.015, // 24-bar log momentum > 1.5% >> 0.6% round trip
+  feeHurdleMomentum: 0.025, // 24-bar log momentum > 2.5%: v2 raised from 1.5% (see STRATEGY.md)
   maxAssetWeight: 0.5,
   maxExposure: 0.6,
+  baseWeight: 0.3,
+  weightSlope: 0.3,
   refVolPerBar: 0.0035, // typical alt/BTC 15m volatility
   minBarsBetweenTrades: 24, // 6h between trades in one asset
   stopLoss: 0.035,
@@ -123,7 +127,7 @@ export const DEFAULT_PARAMS: StrategyParams = {
   cooldownTicks: 96, // lines = 32 steps at 3 lines/step
   rebalanceBand: 0.25,
   totalSteps: 288,
-  lastEntryStep: 252, // no new entries in the last 9 hours
+  lastEntryStep: 216, // no new entries in the last 18 hours: v2 moved from 252 (see STRATEGY.md)
   forceTradeStep: 192, // from step 192, take a decent setup to get a trade
   forceTradeDeadlineStep: 240, // by step 240 trade regardless (prize gate)
 };
@@ -244,7 +248,7 @@ export function computeTargets(
   for (const s of signals) targets.set(s.symbol, 0);
   let remaining = exposureCap;
   for (const s of candidates) {
-    const strength = clamp(0.3 + 0.3 * (s.score - p.entryScore), minWeight, p.maxAssetWeight);
+    const strength = clamp(p.baseWeight + p.weightSlope * (s.score - p.entryScore), minWeight, p.maxAssetWeight);
     const volScale = s.volPerBar > 1e-9 ? clamp(p.refVolPerBar / s.volPerBar, 0.5, 1.3) : 1;
     const desired = clamp(strength * volScale, 0, p.maxAssetWeight);
     const allocated = Math.min(desired, remaining);
