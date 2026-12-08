@@ -34,8 +34,9 @@
  * without a trade), so an alt priced in BTC must earn its place with
  * risk-adjusted multi-horizon momentum + EMA trend + a fee hurdle.
  * Retuned for 15m bars over a 288-step cold-start window: horizons
- * 8/24/64 bars (2h/6h/16h), 24-bar warm-up, fewer larger trades
- * (24-bar minimum between trades per asset, 25% rebalance band),
+ * 8/24/64 bars (2h/6h/16h), 65-bar warm-up (full 64-bar horizon),
+ * fewer larger trades (24-bar minimum between trades per asset,
+ * 25% rebalance band with an initial-entry exception),
  * exposure cap 60% total / 50% per asset — a deliberate risk call:
  * only the top 3 of ~6k entries are paid, so a bot capped at ~20%
  * exposure cannot reach the tail even when right, while 100% exposure
@@ -98,14 +99,22 @@ export interface StrategyParams {
   lastEntryStep: number;
   forceTradeStep: number;
   forceTradeDeadlineStep: number;
+  // v3 structural variants (defaults reproduce v2 exactly):
+  fallbackMode: "v2" | "late" | "nearhold";
+  initialEntryException: boolean;
+  existingRebalanceBand: number | null;
+  horizonMode: "truncate" | "full-renorm";
+  ddRecoveryMode: "reset" | "alltime" | "cap20";
 }
 
 export const DEFAULT_PARAMS: StrategyParams = {
   feeRate: 0.003,
   minTradePercent: 20,
-  // 15m retune: 24 bars = 6h warm-up leaves 264 steps to trade; the
-  // earlier 36-bar/108-horizon set was tuned on longer windows.
-  minHistory: 24,
+  // v3: 65 bars so the 64-bar horizon is fully available before any
+  // entry (v2 entered from 24 bars with the 64-bar term truncated,
+  // double-counting the 24-bar move). Improved median/mean in both
+  // chronological halves of the 119-window backtest.
+  minHistory: 65,
   horizons: [8, 24, 64],
   horizonWeights: [0.3, 0.45, 0.25],
   volWindow: 48,
@@ -130,6 +139,13 @@ export const DEFAULT_PARAMS: StrategyParams = {
   lastEntryStep: 216, // no new entries in the last 18 hours: v2 moved from 252 (see STRATEGY.md)
   forceTradeStep: 192, // from step 192, take a decent setup to get a trade
   forceTradeDeadlineStep: 240, // by step 240 trade regardless (prize gate)
+  fallbackMode: "v2",
+  // v3: a valid 20-24% initial target is no longer suppressed by the
+  // 25% rebalance band (band still applies to existing positions).
+  initialEntryException: true,
+  existingRebalanceBand: null,
+  horizonMode: "truncate",
+  ddRecoveryMode: "reset",
 };
 
 /* ------------------------------------------------------- pure math helpers */
@@ -201,10 +217,27 @@ export function computeSignal(symbol: string, prices: number[], p: StrategyParam
   const slowMomentum = momentum(prices, mid);
   let score = 0;
   if (vol > 1e-9) {
-    for (let i = 0; i < p.horizons.length; i++) {
-      const h = Math.min(p.horizons[i], bars - 1);
-      if (h <= 0) continue;
-      score += (p.horizonWeights[i] ?? 0) * (momentum(prices, h) / (vol * Math.sqrt(h)));
+    if (p.horizonMode === "full-renorm") {
+      // Only fully-available horizons, weights renormalised to sum 1:
+      // a truncated 64-bar term at 24 bars just double-counts the
+      // 24-bar move at full 0.25 weight.
+      let wSum = 0;
+      for (let i = 0; i < p.horizons.length; i++) {
+        if (bars - 1 >= p.horizons[i]) wSum += p.horizonWeights[i] ?? 0;
+      }
+      if (wSum > 0) {
+        for (let i = 0; i < p.horizons.length; i++) {
+          const h = p.horizons[i];
+          if (bars - 1 < h) continue;
+          score += ((p.horizonWeights[i] ?? 0) / wSum) * (momentum(prices, h) / (vol * Math.sqrt(h)));
+        }
+      }
+    } else {
+      for (let i = 0; i < p.horizons.length; i++) {
+        const h = Math.min(p.horizons[i], bars - 1);
+        if (h <= 0) continue;
+        score += (p.horizonWeights[i] ?? 0) * (momentum(prices, h) / (vol * Math.sqrt(h)));
+      }
     }
   }
   const price = prices[bars - 1] ?? 0;
@@ -232,12 +265,13 @@ export function computeTargets(
   heldSymbols: ReadonlySet<string>,
   drawdown: number,
   p: StrategyParams,
+  exposureCapOverride?: number,
 ): Map<string, number> {
   const ddScale =
     drawdown <= p.softDrawdown
       ? 1
       : clamp(1 - (drawdown - p.softDrawdown) / Math.max(p.hardDrawdown - p.softDrawdown, 1e-9), 0, 1);
-  const exposureCap = p.maxExposure * ddScale;
+  const exposureCap = Math.min(p.maxExposure * ddScale, exposureCapOverride ?? Infinity);
   const minWeight = p.minTradePercent / 100;
 
   const candidates = signals
@@ -292,6 +326,7 @@ export interface BotState {
   feesPaidBtc: number;
   firstT: number | null;
   stepIdx: number;
+  recoveryCapActive: boolean;
 }
 
 export function createState(startBtc = 1.0): BotState {
@@ -305,6 +340,7 @@ export function createState(startBtc = 1.0): BotState {
     feesPaidBtc: 0,
     firstT: null,
     stepIdx: 0,
+    recoveryCapActive: false,
   };
 }
 
@@ -471,20 +507,30 @@ export function step(state: BotState, tick: Tick, p: StrategyParams = DEFAULT_PA
   }
   const signal = signals.find((s) => s.symbol === tick.symbol);
 
-  // 1) Hard drawdown circuit-breaker.
-  if (dd >= p.hardDrawdown) {
+  // 1) Hard drawdown circuit-breaker. The official worst-DD never
+  // resets, so v3 tests whether resetting the internal peak (v2)
+  // re-risks into a second drawdown leg.
+  if (state.recoveryCapActive && equity >= state.equityPeakBtc) state.recoveryCapActive = false;
+  const recoveryActive = p.ddRecoveryMode === "cap20" && state.recoveryCapActive;
+  if (dd >= p.hardDrawdown && !recoveryActive) {
     if (a.units > 0) {
       state.cooldownUntilTick = state.tickCount + p.cooldownTicks;
+      if (p.ddRecoveryMode === "cap20") state.recoveryCapActive = true;
       return placeSellAll(`circuit-breaker: DD ${(dd * 100).toFixed(1)}%`);
     }
-    if (
-      state.tickCount > state.cooldownUntilTick &&
-      [...state.assets.values()].every((x) => x.units === 0) &&
-      !anyPending(state)
-    ) {
-      state.equityPeakBtc = equity; // cash never recovers; reset or lock out forever
+    const flat = [...state.assets.values()].every((x) => x.units === 0) && !anyPending(state);
+    if (state.tickCount > state.cooldownUntilTick && flat) {
+      if (p.ddRecoveryMode === "reset") {
+        state.equityPeakBtc = equity; // cash never recovers; reset or lock out forever
+        return hold("circuit-breaker cooldown");
+      } else if (p.ddRecoveryMode === "cap20") {
+        state.recoveryCapActive = true; // fall through: re-enter capped at 20%
+      } else {
+        return hold("circuit-breaker: all-time peak, no re-entry");
+      }
+    } else {
+      return hold("circuit-breaker cooldown");
     }
-    return hold("circuit-breaker cooldown");
   }
 
   // 2) Per-position stops (override throttling).
@@ -496,26 +542,44 @@ export function step(state: BotState, tick: Tick, p: StrategyParams = DEFAULT_PA
   }
 
   const throttled = a.barsSeen - a.lastTradeBar < p.minBarsBetweenTrades;
-  const targets = computeTargets(signals, held, dd, p);
+  const targets = recoveryActive
+    ? computeTargets(signals, held, Math.min(dd, p.softDrawdown), p, 0.2)
+    : computeTargets(signals, held, dd, p);
   const target = targets.get(tick.symbol) ?? 0;
 
   // 3) Forced-trade fallback: no filled trade = no prize at all, so a
   // late, modest, best-available entry beats a perfect record of holds.
-  if (state.trades === 0 && !anyPending(state) && a.units === 0 && state.stepIdx >= p.forceTradeStep) {
+  if (state.trades === 0 && !anyPending(state) && a.units === 0) {
     const best = [...signals].sort((x, y) => y.score - x.score)[0];
-    const decent =
-      signal !== undefined &&
-      best !== undefined &&
-      best.symbol === tick.symbol &&
-      signal.score > 0.3 &&
-      signal.slowMomentum > 0.005;
-    if (decent) {
-      const d = placeBuy(30, `forced-trade setup: best score ${signal.score.toFixed(2)} at step ${state.stepIdx}`);
-      if (d) return d;
-    }
-    if (state.stepIdx >= p.forceTradeDeadlineStep) {
-      const d = placeBuy(20, `forced trade by deadline step ${state.stepIdx} (prize gate)`);
-      if (d) return d;
+    const isBest = signal !== undefined && best !== undefined && best.symbol === tick.symbol;
+    const decent = isBest && signal.score > 0.3 && signal.slowMomentum > 0.005;
+    if (p.fallbackMode === "v2" && state.stepIdx >= p.forceTradeStep) {
+      if (decent) {
+        const d = placeBuy(30, `forced-trade setup: best score ${signal.score.toFixed(2)} at step ${state.stepIdx}`);
+        if (d) return d;
+      }
+      if (state.stepIdx >= p.forceTradeDeadlineStep) {
+        const d = placeBuy(20, `forced trade by deadline step ${state.stepIdx} (prize gate)`);
+        if (d) return d;
+      }
+    } else if (p.fallbackMode === "late" && state.stepIdx >= 280) {
+      // No step-192 bypass: only in the last 8 steps, smallest chunk,
+      // strongest asset, retrying each step if the order cannot fill.
+      // At step 284 any asset line buys, so a missing candle for the
+      // strongest asset cannot forfeit prize eligibility.
+      if (isBest || state.stepIdx >= 284) {
+        const d = placeBuy(20, `forced late trade: strongest asset at step ${state.stepIdx} (prize gate)`);
+        if (d) return d;
+      }
+    } else if (p.fallbackMode === "nearhold" && state.stepIdx >= p.lastEntryStep) {
+      if (decent) {
+        const d = placeBuy(20, `near-hold qualifying trade: best score ${signal.score.toFixed(2)} at step ${state.stepIdx}`);
+        if (d) return d;
+      }
+      if (state.stepIdx >= 284 && (isBest || state.stepIdx >= 284)) {
+        const d = placeBuy(20, `forced late trade at step ${state.stepIdx} (prize gate)`);
+        if (d) return d;
+      }
     }
   }
 
@@ -525,11 +589,21 @@ export function step(state: BotState, tick: Tick, p: StrategyParams = DEFAULT_PA
     return placeSellAll(`exit: score ${signal?.score.toFixed(2) ?? "?"} / trend lost`);
   }
 
-  // 5) Rebalance toward target in >=20% chunks.
+  // 5) Rebalance toward target in >=20% chunks. The 25% band can
+  // suppress a valid 20-24% initial entry (target >= 20% minimum
+  // chunk, gap < band); v3 tests an initial-entry exception and a
+  // tighter band for existing positions.
   const gap = target - currentWeight;
-  if (Math.abs(gap) < p.rebalanceBand) return hold("within rebalance band");
+  const band =
+    currentWeight === 0 && p.initialEntryException
+      ? 0
+      : currentWeight > 0 && p.existingRebalanceBand !== null
+        ? p.existingRebalanceBand
+        : p.rebalanceBand;
+  if (Math.abs(gap) < band) return hold("within rebalance band");
   if (throttled) return hold("throttled: minimum bars between trades");
   if (gap > 0) {
+    if (p.fallbackMode === "nearhold") return hold("near-hold: no normal entries");
     if (state.stepIdx > p.lastEntryStep) return hold("too late for a new entry to pay its fees");
     if (state.tickCount <= state.cooldownUntilTick) return hold("post-circuit-breaker cooldown");
     const d = placeBuy(gap * 100, `entry/add: score ${signal?.score.toFixed(2)}, target ${(target * 100).toFixed(0)}%`);

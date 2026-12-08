@@ -35,7 +35,9 @@ close history (cold start, no warm-up data):
   (48-bar vol window), weighted 0.30/0.45/0.25. This puts horizons and
   assets on one scale: a score near 1 means the move is about one
   standard deviation of the horizon return — a trend, not noise.
-- **Entry gates** (all required): at least 24 bars of history, score
+- **Entry gates** (all required): at least 65 bars of history (v3;
+  v2 used 24, which truncated the 64-bar horizon term and
+  double-counted the 24-bar move), score
   ≥ 1.25, EMA(8) > EMA(24) with price above EMA(24), and 24-bar
   momentum above +2.5% — a fee hurdle well above the 0.6% round-trip
   cost, so the bot never pays 0.3% to chase a move smaller than the
@@ -51,8 +53,10 @@ close history (cold start, no warm-up data):
   multiplier. 60/50 balances tail reach against that multiplier.
 - **Hysteresis and fee throttling**: enter at score ≥ 1.25, exit only
   when score < 0 or the EMA trend is lost; at least 24 bars (6h)
-  between trades in one asset; rebalances within a 25%-of-equity
-  band are ignored. With a 0.3% fee per trade and only 288 steps,
+  between trades in one asset; rebalances of existing positions
+  within a 25%-of-equity band are ignored, but an initial entry is
+  exempt (v3: the band otherwise suppressed valid 20–24% targets,
+  which already meet the 20% minimum chunk). With a 0.3% fee per trade and only 288 steps,
   turnover is the enemy: the design target is a handful of large,
   high-conviction trades, not continuous rebalancing. No new entries
   after step 216 (last 18 hours) — too little time left to earn back
@@ -107,10 +111,11 @@ holdout, and are the whole v2 diff:
 
 Combined 119 windows, score distribution:
 
-| params | median | mean | p90 | max | score>1 | beat buy-hold | worst DD | trades/window |
+| params | median | mean | p90 | max | score>1 | beat equal-weight alt buy-and-hold* | worst DD | trades/window |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | v1 | 0.9838 | 0.9804 | 0.9982 | 1.0261 | 7% | 68% | 6.0% | 4.9 |
 | v2 | 0.9923 | 0.9893 | 1.0004 | 1.0356 | 11% | 77% | 6.0% | 3.0 |
+| v3 | 0.9929 | 0.9909 | 1.0016 | — | 12% | 78% | 6.0% | 2.9 |
 
 Paired per window, v2 beats v1 in 75/119 windows, mean
 +0.89pp of score. Honest limits: median score is still below 1.0 —
@@ -121,3 +126,40 @@ a strong alt rally buy-and-hold (p90 ≈ 1.01–1.02, max ≈ 1.11)
 finishes well ahead. The bet is that the winning tail in a flat or
 falling-alt window sits near 1.00–1.03, where v2's distribution is
 strictly better than v1's.
+
+
+\* The buy-and-hold comparator is an equal-weight ETH/SOL/RAY basket
+held all window (fees in/out), **not** holding BTC. Holding BTC
+scores exactly 1.0 before the prize gate; v2/v3 beat 1.0 in only
+11–12% of windows. Any earlier wording implying 77% vs BTC hold was
+wrong.
+
+## v3 structural review (2026-12-09)
+
+An external critique raised five structural issues; each was
+verified in code and tested alone on the same 119 windows, paired,
+chronological halves (59/60) reported separately (`experiments.ts`):
+
+- **Late fallback** (remove step-192 30% setup, forced 20%
+  strongest-asset at steps 280–284): median/mean up in both halves,
+  but score>1 fell in the first half (5% → 3%). Rejected under the
+  both-halves rule.
+- **Initial-entry band exception**: neutral alone; combined with
+  the 65-bar minimum it improved median and mean in both halves,
+  score>1 5% → 7% (H1) and 17% → 17% (H2). Adopted.
+- **65-bar minimum history**: median/mean up in both halves,
+  score>1 11% → 13% overall. Adopted. (Renormalising truncated
+  horizon weights instead was weaker.)
+- **Drawdown-peak reset**: the breaker fired in only 1/119 windows;
+  all-time-peak and 20%-recovery-cap variants were identical to v2.
+  No change.
+- **Near-hold** (BTC cash + one late 20% qualifying trade): best
+  median (0.9961) and worst DD (1.5%), but p90 fell to 0.9990 and
+  score>1 to 8% — it compresses away the winning tail that a
+  top-3-of-~6,000 payout needs. Rejected as the main strategy.
+
+v3 = v2 + 65-bar minimum + initial-entry exception. No hurdle or
+cutoff re-tuning. Combined: median 0.9923 → 0.9929, mean
+0.9893 → 0.9909, p90 1.0004 → 1.0016, score>1 11% → 12%, worst DD
+unchanged at 6.0%, trades 3.0 → 2.9/window. Modest, structural,
+both-halves — not a new edge claim.
