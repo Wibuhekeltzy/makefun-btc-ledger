@@ -4,9 +4,15 @@
 [![rank](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/Wibuhekeltzy/makefun-btc-ledger/rank.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 [![reward](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/Wibuhekeltzy/makefun-btc-ledger/reward.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 
-Entry for the [make.fun bounty](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4).
+BTC cash is the default position: ETH, SOL and RAY must earn entry
+through risk-adjusted momentum and trend filters, and because the
+protocol gives no balance feedback, the bot simulates its own ledger
+(cash, units, pending orders) to size every trade — a selective,
+drawdown-aware defense of BTC, not an alt basket (119-window median
+score 0.9929, below 1.0; it beats an equal-weight alt basket in 78%
+of windows but holding BTC in only 12%).
 
-Entry for the make.fun bounty
+Entry for the [make.fun bounty](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 `u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4`
 ($50 pot: 1st $30, 2nd $14, 3rd $6; entries close 2026-12-11T12:00Z).
 Paper trading only; no real-trading code, no credentials.
@@ -81,7 +87,7 @@ Node 22.18+ (type stripping), standard library only, no dependencies.
 
 ```sh
 node main.ts       # protocol lines on stdin -> decision lines on stdout
-node backtest.ts   # 118 non-overlapping 288-bar windows (needs network)
+node backtest.ts   # 119 non-overlapping 288-bar windows (needs network)
 ```
 
 ## Files
